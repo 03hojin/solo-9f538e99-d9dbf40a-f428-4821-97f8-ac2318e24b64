@@ -38,12 +38,13 @@ class PgBackend:
 
     async def _connect(self) -> psycopg.AsyncConnection:
         # 业务库可能有空闲连接限制；保持小参数、显式 TCP keepalive
+        # 注意：libpq 参数名是 keepalives_*（不是 tcp_keepalives_*）
         return await psycopg.AsyncConnection.connect(
             self.dsn,
             connect_timeout=5,
-            tcp_keepalives_idle=10,
-            tcp_keepalives_interval=5,
-            tcp_keepalives_count=3,
+            keepalives_idle=10,
+            keepalives_interval=5,
+            keepalives_count=3,
             autocommit=False,
         )
 
@@ -139,10 +140,12 @@ class PgBackend:
                     try:
                         async with cur.copy(copy_sql) as copy:
                             async for batch in copy:
-                                fp.write(batch)
-                                size += len(batch)
+                                # psycopg3 的 COPY 块是 memoryview，无 .count()
+                                chunk = bytes(batch)
+                                fp.write(chunk)
+                                size += len(chunk)
                                 # COPY 的数据块不按行切，用换行符粗略计数
-                                rows += batch.count(b"\n")
+                                rows += chunk.count(b"\n")
                                 if is_interrupted():
                                     raise _SimulatedDisconnect()
                     except _SimulatedDisconnect as exc:

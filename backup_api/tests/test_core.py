@@ -303,7 +303,348 @@ class TestBackupFlow(BackupCase):
         await mgr.stop()
 
 
+class TestPackaging(BackupCase):
+    """打包状态机、下载门禁、失败清理与重打包。"""
+
+    def make_manager(self, backend=None, window: float = WINDOW, sweep: float = 0.05,
+                     zip_writer=None) -> BackupManager:
+        return BackupManager(
+            backend=backend or FakeBackend(),
+            backup_dir=self.tmp,
+            retry_window_seconds=window,
+            sweep_interval=sweep,
+            zip_writer=zip_writer,
+        )
+
+    @async_test
+    async def test_10_job_not_succeeded_while_zip_is_written(self):
+        """ZIP 写盘期间作业必须是 PACKAGING，下载返回 409；写完后才 SUCCEEDED。"""
+        backend = FakeBackend(chunk_delay=0.005, chunks=4)
+        release = asyncio.Event()
+        writing = asyncio.Event()
+
+        def slow_writer(path, files):
+            writing.set()
+            # 在写包线程中同步等待，模拟"ZIP 写到一半"
+            while not release.is_set():
+                time.sleep(0.01)
+            BackupManager._write_zip(path, files)
+
+        mgr = self.make_manager(backend, zip_writer=slow_writer)
+        await mgr.start()
+        job = await mgr.create_job()
+
+        await asyncio.wait_for(writing.wait(), timeout=10)
+        self.assertIs(job.status, JobStatus.PACKAGING)
+        self.assertFalse(job.zip_ready())
+        with self.assertRaises(RuntimeError):
+            mgr.zip_path_if_ready(job.job_id)
+        # 下载门禁：有 CSV 但包没写完 -> 不可下载
+        self.assertIsNone(job.zip_path)
+
+        release.set()
+        await _wait_done(job, timeout=10)
+        self.assertIs(job.status, JobStatus.SUCCEEDED)
+        self.assertIs(job.package_status.value, "DONE")
+        path = mgr.zip_path_if_ready(job.job_id)
+        with zipfile.ZipFile(path) as zf:
+            self.assertEqual(sorted(zf.namelist()), ["details.csv", "orders.csv"])
+        await mgr.stop()
+
+    @async_test
+    async def test_11_snapshot_released_before_packaging(self):
+        """两份 CSV 落盘后立刻释放快照，打包阶段不再持有 holder。"""
+        backend = FakeBackend(chunk_delay=0.005, chunks=4)
+        write_started = asyncio.Event()
+        release = asyncio.Event()
+
+        def slow_writer(path, files):
+            write_started.set()
+            while not release.is_set():
+                time.sleep(0.01)
+            BackupManager._write_zip(path, files)
+
+        mgr = self.make_manager(backend, zip_writer=slow_writer)
+        await mgr.start()
+        job = await mgr.create_job()
+        await asyncio.wait_for(write_started.wait(), timeout=10)
+
+        # 打包进行中：快照已经释放
+        self.assertIs(job.status, JobStatus.PACKAGING)
+        self.assertNotIn(job.snapshot_id, backend._holders)
+
+        release.set()
+        await _wait_done(job, timeout=10)
+        self.assertIs(job.status, JobStatus.SUCCEEDED)
+        await mgr.stop()
+
+    @async_test
+    async def test_12_package_failure_cleans_bad_zip_keeps_csv_and_reports_reason(self):
+        """打包失败：删除坏包、保留 CSV、作业 FAILED 且查询能看到失败原因。"""
+        backend = FakeBackend(chunk_delay=0.005, chunks=4)
+
+        def broken_writer(path, files):
+            # 写出半截坏包后抛错，模拟磁盘写满
+            with open(path, "wb") as fp:
+                fp.write(b"PK\x03\x04 truncated")
+            raise OSError("No space left on device")
+
+        mgr = self.make_manager(backend, zip_writer=broken_writer)
+        await mgr.start()
+        job = await mgr.create_job()
+
+        await _wait_failed(job, timeout=10)
+        self.assertIs(job.status, JobStatus.FAILED)
+        self.assertIn("No space left on device", job.fail_reason)
+        self.assertIn("No space left on device", job.package_error)
+        self.assertEqual(job.package_status.value, "FAILED")
+
+        job_dir = os.path.join(self.tmp, job.job_id)
+        # 坏包（.zip 与 .zip.partial）都被清理
+        self.assertFalse(os.path.exists(os.path.join(job_dir, f"backup_{job.job_id}.zip")))
+        self.assertFalse(os.path.exists(os.path.join(job_dir, f"backup_{job.job_id}.zip.partial")))
+        # 两份 CSV 保留
+        for name in ("orders", "details"):
+            self.assertTrue(os.path.exists(os.path.join(job_dir, f"{name}.csv")))
+        # 下载 409
+        with self.assertRaises(RuntimeError):
+            mgr.zip_path_if_ready(job.job_id)
+        await mgr.stop()
+
+    @async_test
+    async def test_13_repackage_with_csv_after_failure_no_db_needed(self):
+        """打包失败后，仅使用落盘 CSV 重打包成功；期间不访问后端快照。"""
+        backend = FakeBackend(chunk_delay=0.005, chunks=4)
+        fail_first = {"n": 1}
+
+        def flaky_writer(path, files):
+            if fail_first["n"] > 0:
+                fail_first["n"] -= 1
+                with open(path, "wb") as fp:
+                    fp.write(b"PK broken")
+                raise OSError("disk full")
+            BackupManager._write_zip(path, files)
+
+        mgr = self.make_manager(backend, zip_writer=flaky_writer)
+        await mgr.start()
+        job = await mgr.create_job()
+        await _wait_failed(job, timeout=10)
+        self.assertIs(job.status, JobStatus.FAILED)
+
+        # 记录所有后端调用；重打包不应再碰数据库
+        calls = []
+        orig_alive = backend.snapshot_alive
+        orig_release = backend.release_snapshot
+        orig_acquire = backend.acquire_snapshot
+
+        async def spy_alive(j):
+            calls.append("snapshot_alive")
+            return await orig_alive(j)
+
+        async def spy_release(s):
+            calls.append("release_snapshot")
+            return await orig_release(s)
+
+        async def spy_acquire():
+            calls.append("acquire_snapshot")
+            return await orig_acquire()
+
+        backend.snapshot_alive = spy_alive
+        backend.release_snapshot = spy_release
+        backend.acquire_snapshot = spy_acquire
+
+        job2 = mgr.repackage(job.job_id)
+        self.assertIs(job2, job)
+        self.assertIs(job.status, JobStatus.PACKAGING)
+        await _wait_done(job, timeout=10)
+        self.assertIs(job.status, JobStatus.SUCCEEDED)
+        self.assertEqual(job.package_status.value, "DONE")
+        self.assertEqual(calls, [], "重打包不应访问数据库/快照")
+        with zipfile.ZipFile(mgr.zip_path_if_ready(job.job_id)) as zf:
+            self.assertEqual(sorted(zf.namelist()), ["details.csv", "orders.csv"])
+        await mgr.stop()
+
+    @async_test
+    async def test_14_repackage_when_already_packaging_returns_status_without_new_write(self):
+        """正在打包时重复调用 repackage：只返回当前状态，不重复启动打包。"""
+        backend = FakeBackend(chunk_delay=0.005, chunks=4)
+        write_started = asyncio.Event()
+        release = asyncio.Event()
+        write_count = {"n": 0}
+
+        def slow_writer(path, files):
+            write_count["n"] += 1
+            write_started.set()
+            while not release.is_set():
+                time.sleep(0.01)
+            BackupManager._write_zip(path, files)
+
+        mgr = self.make_manager(backend, zip_writer=slow_writer)
+        await mgr.start()
+        job = await mgr.create_job()
+        await asyncio.wait_for(write_started.wait(), timeout=10)
+
+        # 打包进行中并发 20 次重打包请求，全部立即返回当前状态
+        try:
+            results = [mgr.repackage(job.job_id) for _ in range(20)]
+            for r in results:
+                self.assertIs(r, job)
+            self.assertIs(job.status, JobStatus.PACKAGING)
+            # 没有多余的写包任务启动
+            self.assertEqual(write_count["n"], 1)
+        finally:
+            release.set()
+
+        await _wait_done(job, timeout=10)
+        self.assertIs(job.status, JobStatus.SUCCEEDED)
+        self.assertEqual(write_count["n"], 1)
+        self.assertEqual(job.package_attempts, 1)
+        await mgr.stop()
+
+    @async_test
+    async def test_15_repackage_rejected_when_csv_missing(self):
+        """CSV 不齐备时重打包返回错误，不会产生坏包。"""
+        backend = FakeBackend(chunk_delay=0.005)
+        mgr = self.make_manager(backend)
+        await mgr.start()
+        job = await mgr.create_job(fail_tables=["details"])
+        await _wait_table(job, "details", TableStatus.FAILED, timeout=10)
+
+        with self.assertRaises(RuntimeError):
+            mgr.repackage(job.job_id)
+        # 仍在补读窗口内，作业未被重打包改变
+        self.assertIs(job.status, JobStatus.RUNNING)
+        with self.assertRaises(RuntimeError):
+            mgr.zip_path_if_ready(job.job_id)
+        await mgr.stop()
+
+    @async_test
+    async def test_16_zip_written_after_csv_rename_contains_final_data(self):
+        """ZIP 写完整后作业才 SUCCEEDED，且包内数据等于两份最终 CSV。"""
+        backend = FakeBackend(chunk_delay=0.005, chunks=6)
+        mgr = self.make_manager(backend)
+        await mgr.start()
+        job = await mgr.create_job()
+        await _wait_done(job, timeout=10)
+        self.assertIs(job.status, JobStatus.SUCCEEDED)
+        for name in ("orders", "details"):
+            self.assertFalse(os.path.exists(
+                os.path.join(self.tmp, job.job_id, f"{name}.csv.partial")))
+        with zipfile.ZipFile(mgr.zip_path_if_ready(job.job_id)) as zf:
+            for name in ("orders", "details"):
+                with open(os.path.join(self.tmp, job.job_id, f"{name}.csv"), "rb") as fp:
+                    self.assertEqual(zf.read(f"{name}.csv"), fp.read())
+        await mgr.stop()
+
+    @async_test
+    async def test_17_repackage_after_restart_with_postgres_offline(self):
+        """API 重启（作业元数据从磁盘恢复）且数据库不可用，仍能用 CSV 重打包。"""
+        backend = FakeBackend(chunk_delay=0.005, chunks=4)
+
+        def broken_writer(path, files):
+            with open(path, "wb") as fp:
+                fp.write(b"PK broken")
+            raise OSError("Read-only file system")
+
+        mgr = self.make_manager(backend, zip_writer=broken_writer)
+        await mgr.start()
+        job = await mgr.create_job()
+        await _wait_failed(job, timeout=10)
+        await mgr.stop()
+
+        # 模拟 API 重启 + 数据库离线：新 manager 用任何调用都抛错的后端
+        class OfflineBackend:
+            async def acquire_snapshot(self):
+                raise ConnectionError("postgres offline")
+
+            async def release_snapshot(self, snapshot_id):
+                raise ConnectionError("postgres offline")
+
+            async def snapshot_alive(self, job):
+                raise ConnectionError("postgres offline")
+
+            async def export_table(self, *args, **kwargs):
+                raise ConnectionError("postgres offline")
+
+        mgr2 = self.make_manager(OfflineBackend())
+        await mgr2.start()
+        # 作业元数据从磁盘恢复
+        restored = mgr2.get_job(job.job_id)
+        self.assertIs(restored.status, JobStatus.FAILED)
+        # 磁盘恢复可写：repack 成功
+        mgr2.repackage(job.job_id)
+        await _wait_done(restored, timeout=10)
+        self.assertIs(restored.status, JobStatus.SUCCEEDED)
+        with zipfile.ZipFile(mgr2.zip_path_if_ready(job.job_id)) as zf:
+            self.assertEqual(sorted(zf.namelist()), ["details.csv", "orders.csv"])
+        await mgr2.stop()
+
+    @async_test
+    async def test_18_zip_lost_after_restart_can_be_rebuilt_from_csv(self):
+        """重启后 ZIP 丢失（打包态 DONE 但文件不在）应降级为可重打包，而非谎报成功。"""
+        backend = FakeBackend(chunk_delay=0.005, chunks=4)
+        mgr = self.make_manager(backend)
+        await mgr.start()
+        job = await mgr.create_job()
+        await _wait_done(job, timeout=10)
+        zip_path = mgr.zip_path_if_ready(job.job_id)
+        await mgr.stop()
+
+        os.remove(zip_path)  # 模拟 ZIP 被清理/丢失，CSV 仍在
+
+        mgr2 = self.make_manager(FakeBackend())
+        await mgr2.start()
+        restored = mgr2.get_job(job.job_id)
+        self.assertIs(restored.status, JobStatus.FAILED)
+        self.assertFalse(restored.zip_ready())
+        with self.assertRaises(RuntimeError):
+            mgr2.zip_path_if_ready(job.job_id)
+
+        mgr2.repackage(job.job_id)
+        await _wait_done(restored, timeout=10)
+        with zipfile.ZipFile(mgr2.zip_path_if_ready(job.job_id)) as zf:
+            self.assertEqual(sorted(zf.namelist()), ["details.csv", "orders.csv"])
+        await mgr2.stop()
+
+    @async_test
+    async def test_19_metadata_lost_recovered_from_csv_still_repackable(self):
+        """job.json 丢失但两份 CSV 在：按目录恢复为可重打包作业，仍能重建 ZIP。"""
+        backend = FakeBackend(chunk_delay=0.005, chunks=4)
+
+        def broken_writer(path, files):
+            with open(path, "wb") as fp:
+                fp.write(b"PK broken")
+            raise OSError("disk full")
+
+        mgr = self.make_manager(backend, zip_writer=broken_writer)
+        await mgr.start()
+        job = await mgr.create_job()
+        await _wait_failed(job, timeout=10)
+        await mgr.stop()
+
+        os.remove(os.path.join(self.tmp, job.job_id, "job.json"))
+
+        mgr2 = self.make_manager(FakeBackend())
+        await mgr2.start()
+        restored = mgr2.get_job(job.job_id)
+        self.assertIs(restored.status, JobStatus.FAILED)
+        self.assertIn("缺少作业元数据", restored.fail_reason)
+        mgr2.repackage(job.job_id)
+        await _wait_done(restored, timeout=10)
+        with zipfile.ZipFile(mgr2.zip_path_if_ready(job.job_id)) as zf:
+            self.assertEqual(sorted(zf.namelist()), ["details.csv", "orders.csv"])
+        await mgr2.stop()
+
+
 # ---------------- 辅助函数 ----------------
+
+async def _wait_failed(job, timeout: float) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if job.status is JobStatus.FAILED:
+            return
+        await asyncio.sleep(0.02)
+    raise AssertionError(f"job 未在 {timeout}s 内失败，状态 {job.status.value}")
 
 async def _wait_table(job, name: str, status: TableStatus, timeout: float) -> None:
     deadline = time.monotonic() + timeout

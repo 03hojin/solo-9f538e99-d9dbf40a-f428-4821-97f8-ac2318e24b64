@@ -22,9 +22,12 @@ services:
   api:
     build: .
     container_name: backup-api
+    # 用 service_started 而非 service_healthy：数据库离线时 API 也能启动，
+    # entrypoint 最多等 DB_WAIT_SECONDS 秒，超时后照常起服务，
+    # 以便磁盘恢复后直接用已落盘 CSV 重打包。
     depends_on:
       db:
-        condition: service_healthy
+        condition: service_started
     environment:
       PG_DSN: "postgresql://backup:backup@db:5432/appdb"
       BACKUP_DIR: "/data/backups"
@@ -32,6 +35,8 @@ services:
       RETRY_WINDOW_SECONDS: "30"
       # 导出 COPY 每批读取的行数
       COPY_ITERSIZE: "2000"
+      # 启动时等待数据库的秒数；超时也继续启动（供离线重打包）
+      DB_WAIT_SECONDS: "30"
     ports:
       - "8000:8000"
     volumes:

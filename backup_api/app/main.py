@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 from .config import settings
 from .manager import (
     BackupManager,
+    PackageUnavailableError,
     SnapshotInvalidError,
 )
 from .models import EXPORT_TABLES, JobStatus
@@ -29,9 +30,11 @@ app = FastAPI(
         "- 两张表各走独立连接、复用同一快照，业务写入照常不受影响；\n"
         "- 单表断线后 30 秒补读窗口内可单独重试，已导好的表不重读；\n"
         "- 快照失效或窗口到期 -> 整单失败并释放快照；\n"
-        "- 两份 CSV 齐备才开放 ZIP 下载。"
+        "- 两份 CSV 落盘即释放快照；ZIP 完整写完作业才 SUCCEEDED 并开放下载；\n"
+        "- 打包失败会清掉坏包、保留 CSV，可在 POST /jobs/{id}/repackage 用 CSV 重打包"
+        "（不依赖数据库）。"
     ),
-    version="1.0.0",
+    version="1.1.0",
 )
 
 manager: Optional[BackupManager] = None
@@ -81,6 +84,10 @@ class BusinessWriteRequest(BaseModel):
     details_per_order: int = Field(20, ge=1, le=500, description="每单明细数")
 
 
+class PackageFaultRequest(BaseModel):
+    times: int = Field(1, ge=1, le=10, description="接下来连续打包失败的次数")
+
+
 def _require_manager() -> BackupManager:
     assert manager is not None
     return manager
@@ -109,7 +116,7 @@ async def list_jobs():
     return [j.to_dict() for j in _require_manager().list_jobs()]
 
 
-@app.get("/jobs/{job_id}", tags=["查询"], summary="查询单个作业及各表状态")
+@app.get("/jobs/{job_id}", tags=["查询"], summary="查询单个作业及各表状态（含打包状态与失败原因）")
 async def get_job(job_id: str):
     try:
         job = _require_manager().get_job(job_id)
@@ -181,10 +188,52 @@ async def kill_snapshot(job_id: str):
     return {"job_id": job_id, "status": job.status.value, "detail": job.to_dict()}
 
 
-# ---------------- 下载 ----------------
+@app.post("/jobs/{job_id}/fail-package", tags=["故障注入"],
+          summary="模拟 ZIP 打包失败（写出坏包后报磁盘错误，用于演示清理与重打包）")
+async def fail_package(job_id: str, req: PackageFaultRequest):
+    mgr = _require_manager()
+    try:
+        mgr.arm_package_failure(job_id, times=req.times)
+    except KeyError:
+        raise HTTPException(404, "job 不存在")
+    except RuntimeError as exc:
+        raise _http_error(exc, 400)
+    return {
+        "job_id": job_id,
+        "armed": req.times,
+        "detail": "下一次（或已在进行）的打包将失败；坏包会被清理，CSV 保留",
+    }
+
+
+# ---------------- 下载 / 重打包 ----------------
+
+@app.post("/jobs/{job_id}/repackage", status_code=202, tags=["下载"],
+          summary="用已落盘的两份 CSV 重打包 ZIP（不依赖数据库；受理即返回）")
+async def repackage(job_id: str):
+    """磁盘恢复可写后，即使 PostgreSQL 离线，也能用原有 CSV 重打包取回备份。
+
+    - 受理后立即返回 202，写包在后台进行；
+    - 若该作业正在打包，重复请求只返回当前状态（不会重复打包）；
+    - 已打包完成且 ZIP 在盘上时幂等返回；
+    - CSV 不齐备/已丢失时返回 409。
+    """
+    mgr = _require_manager()
+    try:
+        job = mgr.repackage(job_id)
+    except KeyError:
+        raise HTTPException(404, "job 不存在")
+    except PackageUnavailableError as exc:
+        raise _http_error(exc, 409)
+    return {
+        "job_id": job_id,
+        "accepted": True,
+        "status": job.status.value,
+        "detail": job.to_dict(),
+    }
+
 
 @app.get("/jobs/{job_id}/download", tags=["下载"],
-         summary="下载 ZIP（两份 CSV 齐备才开放）")
+         summary="下载 ZIP（ZIP 完整写完后才开放，打包中/失败返回 409）")
 async def download_zip(job_id: str):
     mgr = _require_manager()
     try:
@@ -193,7 +242,7 @@ async def download_zip(job_id: str):
         raise HTTPException(404, "job 不存在")
     try:
         path = mgr.zip_path_if_ready(job_id)
-    except RuntimeError as exc:
+    except PackageUnavailableError as exc:
         raise HTTPException(409, f"ZIP 不可用：{exc}")
     return FileResponse(
         path,
